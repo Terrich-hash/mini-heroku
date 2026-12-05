@@ -1,4 +1,9 @@
-FROM python:3.12-slim
+FROM python:3.12-slim-trixie
+# Install Debian security updates before the image is scanned and published.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends --only-upgrade \
+        libssl3t64 libzstd1 openssl openssl-provider-legacy \
+    && rm -rf /var/lib/apt/lists/*
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt .
