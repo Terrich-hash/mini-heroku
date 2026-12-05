@@ -2,6 +2,7 @@ name: Test and publish
 on:
   push:
     branches: [main]
+    paths-ignore: ['clusters/**', 'docs/**', 'README.md']
   pull_request:
   workflow_dispatch:
 
@@ -9,33 +10,72 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  build:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        app: [hello]
-    defaults:
-      run:
-        working-directory: apps/${{ matrix.app }}
+        app: [hello, echo]
+    env:
+      APP: ${{ matrix.app }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: python -m pip install -r requirements.txt
-      - run: python -m unittest discover -s tests -v
-      - name: Smoke-test the container
+      - name: Run unit tests
         run: |
-          docker build -t local/service:test .
-          cid=$(docker run -d -p 127.0.0.1:18080:8080 local/service:test)
+          cd "apps/$APP"
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests -v
+      - name: Build and smoke-test the release image
+        run: |
+          image="mini-heroku/$APP:$GITHUB_SHA"
+          docker build --pull --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$image" "apps/$APP"
+          cid=$(docker run -d -p 127.0.0.1::8080 "$image")
           trap 'docker logs "$cid"; docker rm -f "$cid" >/dev/null' EXIT
-          # Docker may accept the connection before Gunicorn is ready.
+          addr=$(docker port "$cid" 8080/tcp)
           curl --fail --silent --show-error --retry 15 --retry-all-errors \
             --retry-delay 1 --retry-max-time 20 --connect-timeout 1 --max-time 2 \
-            http://127.0.0.1:18080/ready
+            "http://$addr/ready"
+          mkdir -p dist
+          docker save -o "dist/$APP.tar" "$image"
+          docker run --rm -v "$PWD/dist/$APP.tar:/image.tar:ro" aquasec/trivy:0.64.1 image \
+            --input /image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: image-${{ matrix.app }}
+          path: dist/${{ matrix.app }}.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  integration:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: image-*
+          path: dist
+          merge-multiple: true
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: mini-heroku-ci
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test the digest promotion tool
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m unittest discover -s scripts -p test_promote.py -v
+      - name: Verify chart, promotion, and failed-release rollback
+        run: bash scripts/cluster-drill.sh "$GITHUB_SHA" dist
+      - name: Verify PostgreSQL restores to a clean instance
+        run: bash scripts/restore-drill.sh
 
   publish:
-    needs: test
+    needs: integration
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -43,23 +83,22 @@ jobs:
       packages: write
     strategy:
       matrix:
-        app: [hello]
+        app: [hello, echo]
+    env:
+      APP: ${{ matrix.app }}
     steps:
-      - uses: actions/checkout@v6
-      - name: Build, scan, and publish
+      - uses: actions/download-artifact@v7
+        with:
+          name: image-${{ matrix.app }}
+      - name: Publish the tested and scanned image, without rebuilding
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
-          APP: ${{ matrix.app }}
         run: |
-          set -euo pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}/${APP}:${GITHUB_SHA}"
-          docker build --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" -t "$image" "apps/$APP"
-          scan_dir=$(mktemp -d)
-          trap 'rm -rf "$scan_dir"' EXIT
-          docker save -o "$scan_dir/image.tar" "$image"
-          docker run --rm -v "$scan_dir/image.tar:/image.tar:ro" aquasec/trivy:0.64.1 image --input /image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+          image="ghcr.io/${GITHUB_REPOSITORY,,}/$APP:$GITHUB_SHA"
+          docker load -i "$APP.tar"
+          docker tag "mini-heroku/$APP:$GITHUB_SHA" "$image"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           docker push "$image"
           pinned=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
-          printf 'Deployable image: `%s`\n' "$pinned" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s image: `%s`\n' "$APP" "$pinned" >> "$GITHUB_STEP_SUMMARY"

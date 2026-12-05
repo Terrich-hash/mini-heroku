@@ -1,0 +1,152 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: mini-monitoring}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: mini-probes, namespace: mini-monitoring}
+data:
+  blackbox.yml: |
+    modules:
+      readiness:
+        prober: http
+        timeout: 4s
+        http:
+          method: GET
+          valid_status_codes: [200]
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      scrape_timeout: 8s
+      evaluation_interval: 15s
+    rule_files:
+      - /etc/mini/alerts.yml
+    scrape_configs:
+      - job_name: mini-heroku
+        metrics_path: /probe
+        params:
+          module: [readiness]
+        static_configs:
+          - targets:
+              - http://hello.staging.svc.cluster.local/ready
+              - http://echo.staging.svc.cluster.local/ready
+            labels:
+              environment: staging
+          - targets:
+              - http://hello.production.svc.cluster.local/ready
+              - http://echo.production.svc.cluster.local/ready
+            labels:
+              environment: production
+        relabel_configs:
+          - source_labels: [__address__]
+            target_label: __param_target
+          - source_labels: [__param_target]
+            target_label: instance
+          - target_label: __address__
+            replacement: mini-blackbox:9115
+  alerts.yml: |
+    groups:
+      - name: mini-heroku
+        rules:
+          - alert: MiniHerokuServiceNotReady
+            expr: probe_success{job="mini-heroku"} == 0 or up{job="mini-heroku"} == 0
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ $labels.environment }} endpoint {{ $labels.instance }} failed its readiness probe"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mini-blackbox, namespace: mini-monitoring}
+spec:
+  selector:
+    matchLabels: {app: mini-blackbox}
+  template:
+    metadata:
+      labels: {app: mini-blackbox}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: exporter
+          image: prom/blackbox-exporter:v0.29.1
+          args: [--config.file=/etc/mini/blackbox.yml]
+          ports: [{name: http, containerPort: 9115}]
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 96Mi}
+          volumeMounts: [{name: config, mountPath: /etc/mini, readOnly: true}]
+      volumes: [{name: config, configMap: {name: mini-probes}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mini-blackbox, namespace: mini-monitoring}
+spec:
+  selector: {app: mini-blackbox}
+  ports: [{name: http, port: 9115, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mini-prometheus, namespace: mini-monitoring}
+spec:
+  selector:
+    matchLabels: {app: mini-prometheus}
+  template:
+    metadata:
+      labels: {app: mini-prometheus}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {fsGroup: 65534}
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.16.0
+          args: [--config.file=/etc/mini/prometheus.yml, --storage.tsdb.path=/prometheus, --storage.tsdb.retention.time=24h]
+          ports: [{name: http, containerPort: 9090}]
+          resources:
+            requests: {cpu: 50m, memory: 80Mi}
+            limits: {cpu: 250m, memory: 256Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/mini, readOnly: true}
+            - {name: data, mountPath: /prometheus}
+      volumes:
+        - {name: config, configMap: {name: mini-probes}}
+        - {name: data, emptyDir: {sizeLimit: 256Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mini-prometheus, namespace: mini-monitoring}
+spec:
+  selector: {app: mini-prometheus}
+  ports: [{name: http, port: 9090, targetPort: http}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: restrict-probe-exporter, namespace: mini-monitoring}
+spec:
+  podSelector:
+    matchLabels: {app: mini-blackbox}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: mini-prometheus}
+      ports: [{protocol: TCP, port: 9115}]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [staging, production]
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/instance
+                operator: In
+                values: [hello, echo]
+      ports: [{protocol: TCP, port: 8080}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]

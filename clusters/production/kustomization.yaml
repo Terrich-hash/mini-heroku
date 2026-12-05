@@ -4,3 +4,4 @@ namespace: production
 resources:
   - namespace.yaml
   - release.yaml
+  - echo.yaml

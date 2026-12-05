@@ -4,3 +4,4 @@ namespace: staging
 resources:
   - namespace.yaml
   - release.yaml
+  - echo.yaml

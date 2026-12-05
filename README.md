@@ -1,36 +1,37 @@
 # Mini Heroku
 
-A small GitOps platform for a home lab: test a service, ship an immutable image, and promote that same image from staging to production. The first milestone includes one Flask reference app, a GitHub Actions pipeline, a shared Helm chart, and two Flux release definitions. It does not modify any existing homelab services.
+A small GitOps platform for a home lab. Two different Flask services run through the same pipeline, Helm chart, and staging-to-production promotion process.
 
-## Run the reference app
+```text
+hello + echo → tests → build once → container smoke test + Trivy
+             → disposable Kubernetes integration + recovery drills
+             → publish the exact validated images to GHCR
+             → staging Flux release → review a PR for production
+```
+
+- **Hello** returns a greeting; **Echo** returns a supplied message. Each has separate liveness and readiness endpoints.
+- **CI** promotes the same Docker image through the checks and publishing job. It records the digest for each service in the run summary.
+- **Release drill** verifies both services, promotes the same two image IDs across namespaces, rejects an intentionally unready staging rollout, and measures rollback recovery.
+- **Restore drill** backs up a seeded PostgreSQL database, restores to a separate clean container, and verifies the restored record.
+- **Operations** includes a restricted Prometheus probe stack, a Grafana dashboard, and an Ansible playbook for an explicitly dedicated K3s host.
+
+## Try an app locally
 
 ```bash
-cd apps/hello
+cd apps/echo
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
 python -m unittest discover -s tests -v
 gunicorn --bind 127.0.0.1:8080 app:app
+# In another terminal:
+curl 'http://127.0.0.1:8080/?message=Mini%20Heroku'
 ```
 
-Open `http://127.0.0.1:8080/` or check `/ready`. In Docker: `docker build -t mini-heroku-hello . && docker run --rm -p 127.0.0.1:8080:8080 mini-heroku-hello`.
+## Deploy to your own cluster
 
-## From Git to K3s
+Start with the [homelab runbook](docs/homelab.md). Both Flux environments are suspended until you pin a digest and explicitly activate them. CI uses a disposable kind cluster; a green run does **not** install or deploy anything on your server. Use the [Actions tab](https://github.com/Terrich-hash/mini-heroku/actions) for workflow results and release digests.
 
-1. Push to `main`. CI runs service tests and a container smoke test, then scans and publishes the image to GHCR. Copy the digest reference printed in the successful job summary.
-2. On an isolated K3s test cluster, bootstrap Flux against this repository under `clusters`. Bootstrap is what adds `clusters/flux-system/`; until then, the root Kustomization is intentionally incomplete.
-3. For a private package, create a Kubernetes registry secret named `ghcr-pull` in each namespace after Flux creates them. Use a dedicated read-only package credential; never commit the secret or its source. For public images, remove the corresponding `imagePullSecrets` value instead.
-4. Set `spec.values.image.reference` in `clusters/staging/release.yaml` to the full `ghcr.io/OWNER/REPO/hello@sha256:...` reference and set `spec.suspend: false`. Commit and push, then check `kubectl -n staging rollout status deployment/hello`. Review a PR promoting the identical digest in the production release.
-5. Test without public ingress: `kubectl -n staging port-forward svc/hello 8080:80`, then open `http://127.0.0.1:8080/`.
+## Onboard another demo app
 
-## Rollback drill
-
-After staging is healthy, set `spec.values.demoNotReady: true` on its release and commit it. Watch `kubectl -n staging get pods -w`: the new pod should remain unready while the old pod stays available. Check through the Service (a temporary port-forward can remain attached to one pod, so also inspect the Service's EndpointSlices). Revert the Git commit, wait for reconciliation, and record the time to a healthy rollout. Never run the drill in production.
-
-## Next milestones
-
-- Add a second app to test chart and pipeline reuse.
-- Add Ansible provisioning, private HTTPS, and metrics/alerts.
-- Add a PostgreSQL demo with a separate restore drill.
-
-The app, registry workflow, and cluster deployment have different verification steps. A passing local app test does not mean CI or a live cluster rollout has been verified.
+Add `apps/<name>/` with its Dockerfile and tests. Listen on port 8080; serve `/health` for liveness and `/ready` for readiness. Start from one of the existing Flux releases for each namespace (keep it suspended), add the file to its Kustomization, and list the service in the CI matrix and promotion tool. The Helm chart and release logic stay the same. Extend the integration and probe target list if the new service should be part of the demo.
