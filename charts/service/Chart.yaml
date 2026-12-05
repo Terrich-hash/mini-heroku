@@ -1,0 +1,5 @@
+apiVersion: v2
+name: service
+description: Reusable chart for a small HTTP service
+version: 0.1.0
+type: application

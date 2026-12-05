@@ -1,0 +1,6 @@
+image:
+  reference: ""
+imagePullSecrets: []
+containerPort: 8080
+replicas: 1
+demoNotReady: false

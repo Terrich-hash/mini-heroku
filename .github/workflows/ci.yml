@@ -1,0 +1,62 @@
+name: Test and publish
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        app: [hello]
+    defaults:
+      run:
+        working-directory: apps/${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - name: Smoke-test the container
+        run: |
+          docker build -t local/service:test .
+          cid=$(docker run -d -p 127.0.0.1:18080:8080 local/service:test)
+          trap 'docker logs "$cid"; docker rm -f "$cid" >/dev/null' EXIT
+          curl --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:18080/ready
+
+  publish:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        app: [hello]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build, scan, and publish
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          APP: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}/${APP}:${GITHUB_SHA}"
+          docker build --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" -t "$image" "apps/$APP"
+          scan_dir=$(mktemp -d)
+          trap 'rm -rf "$scan_dir"' EXIT
+          docker save -o "$scan_dir/image.tar" "$image"
+          docker run --rm -v "$scan_dir/image.tar:/image.tar:ro" aquasec/trivy:0.64.1 image --input /image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker push "$image"
+          pinned=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+          printf 'Deployable image: `%s`\n' "$pinned" >> "$GITHUB_STEP_SUMMARY"
