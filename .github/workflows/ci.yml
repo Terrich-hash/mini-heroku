@@ -29,7 +29,10 @@ jobs:
           docker build -t local/service:test .
           cid=$(docker run -d -p 127.0.0.1:18080:8080 local/service:test)
           trap 'docker logs "$cid"; docker rm -f "$cid" >/dev/null' EXIT
-          curl --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:18080/ready
+          # Docker may accept the connection before Gunicorn is ready.
+          curl --fail --silent --show-error --retry 15 --retry-all-errors \
+            --retry-delay 1 --retry-max-time 20 --connect-timeout 1 --max-time 2 \
+            http://127.0.0.1:18080/ready
 
   publish:
     needs: test
